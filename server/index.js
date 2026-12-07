@@ -125,8 +125,14 @@ async function fetchTrip(key) {
   try {
     res = await fetch(url, {
       headers: { Accept: 'application/json', 'User-Agent': 'trek-wanderlog-import/1.0' },
+      // Never let a stalled connection hold /import open forever — the page would
+      // just see `busy` for the same job id on every retry.
+      signal: AbortSignal.timeout(15000),
     });
   } catch (e) {
+    if (e && (e.name === 'TimeoutError' || e.name === 'AbortError')) {
+      throw new Error('Could not reach Wanderlog: no response within 15s');
+    }
     throw new Error(`Could not reach Wanderlog: ${e.message}`);
   }
   if (!res.ok) throw new Error(`Wanderlog returned HTTP ${res.status}`);
