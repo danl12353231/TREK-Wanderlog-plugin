@@ -35,9 +35,9 @@ returns the previously created trip instead of duplicating it.
 
 ## Compatibility
 
-Supports TREK **3.4.0+**, including the 4.x line (manifest `"trek": ">=3.4.0 <5.0.0"`).
-No host code or client bridge changes were needed for 4.x — the plugin uses the
-stable `ctx` RPC surface, `definePlugin` routes and the `window.trek` frame bridge.
+Supports TREK **3.4.0+**, including the 4.x and 5.x lines (manifest `"trek": ">=3.4.0 <6.0.0"`).
+The plugin supports both SQLite and PostgreSQL plugin databases on TREK 5 while
+remaining compatible with the earlier SQLite-only host API.
 
 ## Screenshots
 

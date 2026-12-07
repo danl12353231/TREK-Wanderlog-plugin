@@ -203,6 +203,7 @@
   var input = document.getElementById('url');
   var btn = document.getElementById('go');
   var pollTimer = null;
+  var pollInFlight = false;
   var jobId = null;
   var tripId = null;
   var importing = false;
@@ -277,16 +278,37 @@
     panel('p-title').textContent = 'Importing…';
   }
 
-  function pollProgress() {
-    if (!importing || !jobId) return;
-    window.trek.invoke('/progress?job=' + encodeURIComponent(jobId), { method: 'GET' })
-      .then(function (d) {
-        if (d && d.ok) renderProgress(d.job);
-      })
-      .catch(function () { /* transient poll failure — ignore */ });
+  // The host bridge has no timeout of its own: a route call the host never answers
+  // would leave the page spinning forever. Race every call against a deadline and
+  // turn synchronous throws (e.g. a missing bridge) into rejections.
+  var CALL_TIMEOUT_MS = 20000;
+  var MAX_BUSY = 90; // ~30s of `busy` replies before giving up
+  function call(sub, opts) {
+    return new Promise(function (resolve, reject) {
+      var timer = setTimeout(function () { reject(new Error('timeout: no reply from the plugin server')); }, CALL_TIMEOUT_MS);
+      var p;
+      try { p = window.trek.invoke(sub, opts); } catch (e) { clearTimeout(timer); reject(e); return; }
+      Promise.resolve(p).then(
+        function (v) { clearTimeout(timer); resolve(v); },
+        function (e) { clearTimeout(timer); reject(e); }
+      );
+    });
   }
 
-  function stopPolling() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
+  function pollProgress() {
+    if (!importing || !jobId || pollInFlight) return;
+    pollInFlight = true;
+    call('/progress?job=' + encodeURIComponent(jobId), { method: 'GET' })
+      .then(function (d) {
+        if (d && d.ok) renderProgress(d.job);
+      }, function () { /* transient poll failure — the import call reports fatal errors */ })
+      .then(function () { pollInFlight = false; }, function () { pollInFlight = false; });
+  }
+
+  function stopPolling() {
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    pollInFlight = false;
+  }
 
   // Repeatedly POST /continue (each call is bounded to stay under the client's 8s
   // timeout) until the import reports done. The host forwards each call through the
@@ -295,17 +317,22 @@
   // never fatal: the next /continue simply resumes where the last chunk stopped.
   // `busy` responses (a previous request is still finishing in the plugin process)
   // are waited out too. /progress keeps polling throughout so the UI stays live.
-  function runContinue(tries) {
+  function runContinue(tries, busy) {
     if (!importing) return;
-    window.trek.invoke('/continue', { method: 'POST', body: { job: jobId } })
+    busy = busy || 0;
+    call('/continue', { method: 'POST', body: { job: jobId } })
       .then(function (r) {
         if (!r || !r.ok) { failImport((r && r.message) || 'Unknown error.'); return; }
-        if (r.busy) { setTimeout(function () { runContinue(tries); }, 350); return; }
+        if (r.busy) {
+          if (busy >= MAX_BUSY) { failImport('The plugin server is stuck on this import. Restart the plugin (or TREK), then press Import again to resume.'); return; }
+          setTimeout(function () { runContinue(tries, busy + 1); }, 350);
+          return;
+        }
         renderContinue(r);
         if (r.done) {
           finishImport(r);
         } else {
-          setTimeout(function () { runContinue(0); }, 120);
+          setTimeout(function () { runContinue(0, 0); }, 120);
         }
       })
       .catch(function (err) {
@@ -314,7 +341,7 @@
         if (isTimeoutError(err)) {
           if (tries < 30) {
             panel('p-sub').textContent = 'Server still working — retrying…';
-            setTimeout(function () { runContinue(tries + 1); }, 700);
+            setTimeout(function () { runContinue(tries + 1, busy); }, 700);
             return;
           }
           failImport('Timed out repeatedly. The import is still running server-side — wait a few seconds, then press Import again to resume it. (' + msg + ')');
@@ -381,6 +408,11 @@
   window.doImport = function () {
     var url = input.value.trim();
     if (!url || importing) return;
+    if (!window.trek || typeof window.trek.invoke !== 'function') {
+      show('panel-error');
+      renderError('The TREK bridge (window.trek) is missing — this page was installed without being built. Run "npx trek-plugin-sdk pack" and install the resulting plugin.zip instead of the raw source folder.');
+      return;
+    }
     importing = true;
     btn.disabled = true;
     btn.textContent = 'Importing…';
@@ -397,12 +429,17 @@
   // POST /import once. Retried on the host's 8s timeout and on `busy`: the request
   // keeps running server-side and creating the job/trip is idempotent + resumable,
   // so a retry with the same job id simply returns the job that is already there.
-  function sendImport(url, tries) {
+  function sendImport(url, tries, busy) {
     if (!importing) return;
-    window.trek.invoke('/import', { method: 'POST', body: { url: url, job: jobId } })
+    busy = busy || 0;
+    call('/import', { method: 'POST', body: { url: url, job: jobId } })
       .then(function (data) {
         if (!data || !data.ok) { failImport((data && data.message) || 'Unknown error.'); return; }
-        if (data.busy) { setTimeout(function () { sendImport(url, tries); }, 350); return; }
+        if (data.busy) {
+          if (busy >= MAX_BUSY) { failImport('The plugin server never finished starting this import. Check the TREK server log for "wanderlog import" messages, restart the plugin, and try again.'); return; }
+          setTimeout(function () { sendImport(url, tries, busy + 1); }, 350);
+          return;
+        }
         if (data.duplicate) {
           stopPolling();
           renderDone(data);
@@ -424,7 +461,7 @@
         var msg = errMsg(err);
         if (isTimeoutError(err) && tries < 8) {
           panel('p-sub').textContent = 'Server still working — retrying…';
-          setTimeout(function () { sendImport(url, tries + 1); }, 900);
+          setTimeout(function () { sendImport(url, tries + 1, busy); }, 900);
           return;
         }
         failImport(msg);
