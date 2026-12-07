@@ -203,6 +203,7 @@
   var input = document.getElementById('url');
   var btn = document.getElementById('go');
   var pollTimer = null;
+  var pollInFlight = false;
   var jobId = null;
   var tripId = null;
   var importing = false;
@@ -295,15 +296,19 @@
   }
 
   function pollProgress() {
-    if (!importing || !jobId) return;
+    if (!importing || !jobId || pollInFlight) return;
+    pollInFlight = true;
     call('/progress?job=' + encodeURIComponent(jobId), { method: 'GET' })
       .then(function (d) {
         if (d && d.ok) renderProgress(d.job);
-      })
-      .catch(function () { /* transient poll failure — ignore */ });
+      }, function () { /* transient poll failure — the import call reports fatal errors */ })
+      .then(function () { pollInFlight = false; }, function () { pollInFlight = false; });
   }
 
-  function stopPolling() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
+  function stopPolling() {
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    pollInFlight = false;
+  }
 
   // Repeatedly POST /continue (each call is bounded to stay under the client's 8s
   // timeout) until the import reports done. The host forwards each call through the

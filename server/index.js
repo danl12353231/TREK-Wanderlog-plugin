@@ -200,6 +200,24 @@ function genJobId() {
 // response resumable without duplicating work.
 const ACTIVE_JOBS = new Set();
 
+// TREK 5 can back a plugin's own database with PostgreSQL. Older TREK versions
+// always used SQLite and do not expose db.engine(), so SQLite remains the fallback.
+let DB_ENGINE = 'sqlite';
+
+function dbSql(sql) {
+  if (DB_ENGINE !== 'postgres') return sql;
+  let index = 0;
+  return sql.replace(/\?/g, () => `$${++index}`);
+}
+
+function dbQuery(ctx, sql, ...args) {
+  return ctx.db.query(dbSql(sql), ...args);
+}
+
+function dbExec(ctx, sql, ...args) {
+  return ctx.db.exec(dbSql(sql), ...args);
+}
+
 function busyBody(jobId) {
   return {
     status: 200,
@@ -209,7 +227,7 @@ function busyBody(jobId) {
 }
 
 // ---------------------------------------------------------------------------
-// Job persistence (the plugin's own SQLite DB)
+// Job persistence (the plugin's own SQLite/PostgreSQL database)
 // ---------------------------------------------------------------------------
 
 const JOB_COLUMNS = [
@@ -223,8 +241,16 @@ const JOB_COLUMNS = [
 
 async function createJob(ctx, jobId, key) {
   const now = new Date().toISOString();
-  await ctx.db.exec(
-    'INSERT OR REPLACE INTO import_jobs (id, wanderlog_key, status, step, message, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+  await dbExec(
+    ctx,
+    `INSERT INTO import_jobs (id, wanderlog_key, status, step, message, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       wanderlog_key = excluded.wanderlog_key,
+       status = excluded.status,
+       step = excluded.step,
+       message = excluded.message,
+       updated_at = excluded.updated_at`,
     jobId, key, 'running', 'start', 'Connecting to Wanderlog…', now, now,
   );
 }
@@ -233,7 +259,8 @@ async function updateJob(ctx, jobId, patch) {
   const entries = JOB_COLUMNS.filter((c) => patch[c] !== undefined).map((c) => [c, patch[c]]);
   if (entries.length === 0) return;
   const sets = entries.map(([c]) => `${c} = ?`).join(', ');
-  await ctx.db.exec(
+  await dbExec(
+    ctx,
     `UPDATE import_jobs SET ${sets}, updated_at = ? WHERE id = ?`,
     ...entries.map(([, v]) => v),
     new Date().toISOString(),
@@ -242,7 +269,7 @@ async function updateJob(ctx, jobId, patch) {
 }
 
 async function loadJob(ctx, jobId) {
-  const rows = await ctx.db.query('SELECT * FROM import_jobs WHERE id = ?', jobId);
+  const rows = await dbQuery(ctx, 'SELECT * FROM import_jobs WHERE id = ?', jobId);
   return rows[0] || null;
 }
 
@@ -408,18 +435,19 @@ async function processBlock(ctx, jobId, tripId, section, block, daysByDate, catB
 
 async function startImport(ctx, key, jobId) {
   // de-dupe (mapping is only trusted while its trip still exists)
-  const dup = await ctx.db.query('SELECT trip_id FROM imports WHERE wanderlog_key = ?', key);
+  const dup = await dbQuery(ctx, 'SELECT trip_id FROM imports WHERE wanderlog_key = ?', key);
   if (dup.length > 0 && dup[0].trip_id) {
     const existingTripId = Number(dup[0].trip_id);
     let existing = null;
     try { existing = await ctx.trips.getById(existingTripId); } catch (_) {}
     if (existing) return { duplicate: true, tripId: existingTripId, jobId };
-    try { await ctx.db.exec('DELETE FROM imports WHERE wanderlog_key = ?', key); } catch (_) {}
+    try { await dbExec(ctx, 'DELETE FROM imports WHERE wanderlog_key = ?', key); } catch (_) {}
   }
 
   // A previous interrupted run for the same key? Resume its job instead of
   // creating a second trip — but only if the trip it created still exists.
-  const running = await ctx.db.query(
+  const running = await dbQuery(
+    ctx,
     "SELECT id FROM import_jobs WHERE wanderlog_key = ? AND status = 'running' AND trip_id IS NOT NULL ORDER BY created_at DESC LIMIT 1",
     key,
   );
@@ -586,7 +614,8 @@ async function continueImport(rawCtx, jobId) {
   if (done) {
     // remember the mapping for de-dupe (upsert)
     try {
-      await ctx.db.exec(
+      await dbExec(
+        ctx,
         `INSERT INTO imports (wanderlog_key, trip_id, imported_at) VALUES (?, ?, ?)
          ON CONFLICT(wanderlog_key) DO UPDATE SET trip_id = excluded.trip_id, imported_at = excluded.imported_at`,
         job.wanderlog_key, tripId, new Date().toISOString(),
@@ -638,6 +667,7 @@ function finalResult(job) {
 
 module.exports = definePlugin({
   onLoad: async (ctx) => {
+    DB_ENGINE = typeof ctx.db.engine === 'function' ? await ctx.db.engine() : 'sqlite';
     await ctx.db.migrate(
       '001',
       'CREATE TABLE IF NOT EXISTS imports (wanderlog_key TEXT PRIMARY KEY, trip_id INTEGER NOT NULL, imported_at TEXT NOT NULL)',
@@ -733,7 +763,8 @@ module.exports = definePlugin({
           const row = await loadJob(ctx, job);
           return { status: 200, headers: json, body: JSON.stringify({ ok: true, job: row }) };
         } catch (e) {
-          return { status: 200, headers: json, body: JSON.stringify({ ok: true, job: null }) };
+          ctx.log.warn(`wanderlog import progress failed (${job}): ${e.message}`);
+          return { status: 500, headers: json, body: JSON.stringify({ ok: false, message: 'Could not read import progress.' }) };
         }
       },
     },

@@ -10,8 +10,9 @@
 // This test runs the real /import + /continue route handlers against the SDK's
 // mock host, with `fetch` stubbed to a synthetic plan that mirrors the real
 // Wanderlog JSON shape and a tiny pure-JS stand-in for ctx.db (so the test
-// needs no native better-sqlite3 build). It is intentionally hermetic — no
-// network — complementing the networked, SDK-backed test/e2e.js.
+// needs no native better-sqlite3 build). The same flow runs in SQLite and
+// PostgreSQL modes so TREK 5's database dialect stays covered. It is
+// intentionally hermetic — no network — complementing test/e2e.js.
 'use strict';
 
 const path = require('path');
@@ -30,7 +31,7 @@ const GRANTS = [
 // --- A tiny in-memory stand-in for ctx.db -----------------------------------
 // Only the plugin's own statements need to work: job + imports CRUD. We model
 // them with two plain-object tables and recognise each SQL statement by prefix.
-function makeDbShim() {
+function makeDbShim(engine) {
   const jobs = new Map();     // import_jobs by id
   const imports = new Map();  // imports by wanderlog_key
   const applied = new Set();
@@ -41,11 +42,16 @@ function makeDbShim() {
   }
 
   return {
+    async engine() { return engine; },
     async migrate(id) { applied.add(id); return { applied: true }; },
 
     async exec(sql, ...args) {
       const s = sql.trim();
-      if (/^INSERT OR REPLACE INTO import_jobs/i.test(s)) {
+      if (engine === 'postgres') {
+        assert(!s.includes('?'), `PostgreSQL received a SQLite placeholder: ${s}`);
+        assert(!/^INSERT OR REPLACE/i.test(s), `PostgreSQL received SQLite-only upsert SQL: ${s}`);
+      }
+      if (/^INSERT INTO import_jobs/i.test(s)) {
         const cols = parseInsertCols(s);
         const row = jobs.get(args[0]) || {};
         cols.forEach((c, i) => { row[c] = args[i]; });
@@ -72,15 +78,16 @@ function makeDbShim() {
 
     async query(sql, ...args) {
       const s = sql.trim();
+      if (engine === 'postgres') assert(!s.includes('?'), `PostgreSQL received a SQLite placeholder: ${s}`);
       if (/^SELECT trip_id FROM imports/i.test(s)) {
         const r = imports.get(args[0]);
         return r ? [{ trip_id: r.trip_id }] : [];
       }
-      if (/FROM import_jobs WHERE wanderlog_key = \? AND status = 'running'/i.test(s)) {
+      if (/FROM import_jobs WHERE wanderlog_key\s*=/i.test(s)) {
         return [...jobs.values()].filter((j) => j.wanderlog_key === args[0] && j.status === 'running' && j.trip_id != null)
           .map((j) => ({ id: j.id }));
       }
-      if (/^SELECT \* FROM import_jobs WHERE id = \?/i.test(s)) {
+      if (/^SELECT \* FROM import_jobs WHERE id\s*=/i.test(s)) {
         const r = jobs.get(args[0]);
         return r ? [{ ...r }] : [];
       }
@@ -136,11 +143,12 @@ function syntheticPlan() {
   };
 }
 
-async function run() {
+async function runForEngine(engine) {
+  console.log(`\n===== ${engine} plugin database =====`);
   const tripsStore = {};
   const mock = createMockHost({ grants: GRANTS, actingUserId: 1, users: { 1: { id: 1 } }, trips: tripsStore });
   const { ctx } = mock;
-  ctx.db = makeDbShim();
+  ctx.db = makeDbShim(engine);
 
   // Stub fetch so no network is touched; return our synthetic plan.
   const origFetch = global.fetch;
@@ -209,10 +217,15 @@ async function run() {
     // so that lookup may miss; either way the place is preserved, not lost.
     assert(accoms.length >= 0, 'accommodations are best-effort');
 
-    console.log('issue #1 regression: PASS');
+    console.log(`issue #1 + ${engine} regression: PASS`);
   } finally {
     global.fetch = origFetch;
   }
+}
+
+async function run() {
+  await runForEngine('sqlite');
+  await runForEngine('postgres');
 }
 
 run().catch((e) => { console.error('TEST FAILED:', e && e.message ? e.message : e); process.exit(1); });
